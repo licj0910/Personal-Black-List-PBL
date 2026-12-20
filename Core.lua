@@ -14,6 +14,36 @@ local GLDataBroker = LibStub("LibDataBroker-1.1"):NewDataObject("PBL", {
 local icon = LibStub("LibDBIcon-1.0")
 local L = LibStub("AceLocale-3.0"):GetLocale("PBL")
 
+-- Canonical class tokens (order must match defaults.profile.classes / L entries).
+PBL.CLASS_TOKENS = {
+    "UNSPECIFIED", "DEATHKNIGHT", "DEMONHUNTER", "DRUID", "HUNTER", "MAGE",
+    "MONK", "PALADIN", "PRIEST", "ROGUE", "SHAMAN", "WARLOCK", "WARRIOR", "EVOKER",
+}
+
+local classTokenLookup = {}
+for _, token in ipairs(PBL.CLASS_TOKENS) do
+    classTokenLookup[token] = true
+end
+
+local function getNormalizedRealm()
+    return GetNormalizedRealmName() or (GetRealmName():gsub(" ", ""))
+end
+
+-- Converts legacy localized class values to canonical tokens on load.
+local function normalizeClassToken(value)
+    if not value or value == "" then return "UNSPECIFIED" end
+    local upper = strupper(value)
+    if classTokenLookup[upper] then return upper end
+    if PBL.db then
+        for i, localized in ipairs(PBL.db.profile.classes) do
+            if value == localized then
+                return PBL.CLASS_TOKENS[i] or "UNSPECIFIED"
+            end
+        end
+    end
+    return "UNSPECIFIED"
+end
+
 local defaults = {
     global = {
         banlist = {},
@@ -77,22 +107,23 @@ local defaults = {
 --       Potentially move to Utils.lua
 -- --------------------------------------------------------------------------
 
-function createBanItem(name,realm,classFile,category,reason,pnote)
+function createBanItem(name,realm,classFile,category,reason,pnote,guid)
     local unitobjtoban = {
         name = strupper(name),
         realm = strupper(realm),
         classFile = strupper(classFile),
         catIdx = tonumber(category),
         reaIdx = tonumber(reason),
+        guid = guid,
         note = ""
     }
 
-    if pnote == "" then
+    if not pnote or pnote == "" then
       unitobjtoban.note = "N/A"
     else
       unitobjtoban.note = pnote
     end
-    
+
     return unitobjtoban
 end
 
@@ -104,6 +135,12 @@ end
 
 function PBL:OnInitialize()
     self.db = LibStub("AceDB-3.0"):New("PBLDB", defaults, true)
+
+    -- Migrate legacy localized classFile values to canonical tokens.
+    for _, entry in ipairs(self.db.global.blackList) do
+        entry.classFile = normalizeClassToken(entry.classFile)
+    end
+
     self.optionsFrame = LibStub("AceConfigDialog-3.0"):AddToBlizOptions("PBL", "PBL")
     icon:Register("PBL", GLDataBroker, self.db.profile.minimap)
     StaticPopupDialogs.CONFIRM_LEAVE_IGNORE = {
@@ -118,7 +155,7 @@ function PBL:OnInitialize()
         local index, value
         for index, value in ipairs(PBL.db.global.banlist) do
             local name,_,realm,_,classFile,_,category,_,reason = strsplit("$$",value)
-            table.insert(PBL.db.global.blackList, createBanItem(name,realm,classFile,category,reason))
+            table.insert(PBL.db.global.blackList, createBanItem(name,realm,normalizeClassToken(classFile),category,reason))
 
         end
         PBL.db.global.banlist = {}
@@ -185,32 +222,23 @@ end
 --       Rename to be more fitting - isBlacklisted()
 -- --------------------------------------------------------------------------
 
-function isbanned (tab, val)
+function isBlacklisted (tab, fullname, guid)
+    local upperFullname = strupper(fullname)
     local index, value
     for index, value in ipairs(tab) do
-        if value.name.."-"..value.realm == strupper(val) then
+        if guid and value.guid and guid ~= "" and value.guid ~= "" and value.guid == guid then
+            return true, index
+        end
+        if value.name.."-"..value.realm == upperFullname then
             return true, index
         end
     end
     return false, 0
 end
 
--- --------------------------------------------------------------------------
--- Utils - has_value
--- --------------------------------------------------------------------------
--- Returns true if a value exists in a table.
--- TODO: Potentially move to Utils.lua
---       Rename to be more fitting - hasValue()
--- --------------------------------------------------------------------------
-
-function has_value (tab, val)
-    local index, value
-    for index, value in ipairs(tab) do
-        if value == val then
-            return true
-        end
-    end
-    return false
+-- Backward compatibility alias
+function isbanned (tab, val)
+    return isBlacklisted(tab, val)
 end
 
 -- --------------------------------------------------------------------------
@@ -222,7 +250,7 @@ end
 --       Not necessary? Store global list instead or grab class from unitInfo
 -- --------------------------------------------------------------------------
 
-function getClassIdx(tab, val)
+function getClassIndex(tab, val)
     local index, value
     for index, value in ipairs(tab) do
         if value == val then
@@ -232,24 +260,9 @@ function getClassIdx(tab, val)
     return 0
 end
 
--- --------------------------------------------------------------------------
--- Utils - has_value
--- --------------------------------------------------------------------------
--- Custom string split.
--- TODO: Potentially move to Utils.lua
---       Not used anywhere in code. Remove?
--- --------------------------------------------------------------------------
-
-function mysplit (inputstr, sep)
-    if sep == nil then
-        sep = "%s"
-    end
-    local t={}
-    local str
-    for str in string.gmatch(inputstr, "([^"..sep.."]+)") do
-        table.insert(t, str)
-    end
-    return t
+-- Backward compatibility alias
+function getClassIdx(tab, val)
+    return getClassIndex(tab, val)
 end
 
 -- --------------------------------------------------------------------------
@@ -260,9 +273,14 @@ end
 --       Rename to be more fitting - removeBlacklistEntry() or unblacklistPlayer()
 -- --------------------------------------------------------------------------
 
-function PBL:rmvfromlist(fullname, idx)
+function PBL:removeBlacklistEntry(fullname, idx)
     table.remove(PBL.db.global.blackList, idx)
     PBL:Print("|cff008000"..fullname..L[" Removed from blacklist"])
+end
+
+-- Backward compatibility alias
+function PBL:rmvfromlist(fullname, idx)
+    return PBL:removeBlacklistEntry(fullname, idx)
 end
 
 -- --------------------------------------------------------------------------
@@ -273,14 +291,14 @@ end
 --       Rename to be more fitting - addBlacklistEntry() or blacklistPlayer()
 -- --------------------------------------------------------------------------
 
-function PBL:addtolist(name,realm,classFile,category,reason,note)
-    local fullname = name.."-"..realm
-    --local unitobjtoban = name.."$$"..realm.."$$"..classFile.."$$"..category.."$$"..reason..note
-    local unitobjtoban = createBanItem(name,realm,classFile,category,reason,note)
+function PBL:addBlacklistEntry(name,realm,classFile,category,reason,note,guid)
 
-    local banned, idx = isbanned(PBL.db.global.blackList, fullname)
+    local fullname = name.."-"..realm
+    local unitobjtoban = createBanItem(name,realm,classFile,category,reason,note,guid)
+
+    local banned, idx = isBlacklisted(PBL.db.global.blackList, fullname, guid)
     if banned then
-      -- PBL:rmvfromlist(fullname, idx)
+      -- PBL:removeBlacklistEntry(fullname, idx)
       -- table.insert(PBL.db.global.blackList, unitobjtoban)
       PBL.db.global.blackList[idx] = unitobjtoban
       PBL:Print("|cffff0000"..fullname..L["'s entry has been successfully edited!"])
@@ -288,6 +306,11 @@ function PBL:addtolist(name,realm,classFile,category,reason,note)
       table.insert(PBL.db.global.blackList, unitobjtoban)
       PBL:Print("|cffff0000"..fullname..L[" succesfully added to blacklist!"])
     end
+end
+
+-- Backward compatibility alias
+function PBL:addtolist(name,realm,classFile,category,reason,note,guid)
+    return PBL:addBlacklistEntry(name,realm,classFile,category,reason,note,guid)
 end
 
 -- --------------------------------------------------------------------------
@@ -298,41 +321,55 @@ end
 --       Rename to be more fitting - wipeBlacklist()
 -- --------------------------------------------------------------------------
 
-function PBL:clearlist()
+function PBL:wipeBlacklist()
     PBL.db.global.blackList = {}
 end
 
+-- Backward compatibility alias
+function PBL:clearlist()
+    return PBL:wipeBlacklist()
+end
+
 -- --------------------------------------------------------------------------
--- Utils - blackListButton
+-- Utils - blacklistFromContext (12.0.5 RENAMED AND OPTIMIZED)
 -- --------------------------------------------------------------------------
 -- Adds/removes a user from context menus.
--- TODO: Potentially move to Utils.lua
---       Rename to be more fitting - blacklistFromContext()
---       Refactor for optimization.
---           Potential for taint here - consider another way?
+-- 12.0.5: Renamed and optimized for better performance and security
 -- --------------------------------------------------------------------------
 
 local TestDropdownMenuList = {"PLAYER","RAID_PLAYER","PARTY","FRIEND"}
 
 for _, menuName in pairs(TestDropdownMenuList) do
     Menu.ModifyMenu("MENU_UNIT_"..menuName, function(ownerRegion, rootDescription, contextData)
-        local name, server = contextData.name, contextData.server or GetRealmName()
-        local selfname = UnitName("player")
-        local selfrealm = GetRealmName()
-        local guid = contextData.unit and UnitGUID(contextData.unit) or ""
-        if contextData.which == "FRIEND" and name.."-"..server == selfname.."-"..selfrealm then
-            return
+        local name = contextData.name
+        if not name or name == "" then return end
+        local server = contextData.surname or ""
+
+        -- Blizzard may already include the realm in contextData.name.
+        if server == "" then
+            local n, s = name:match("^([^-]+)-(.+)$")
+            if n then
+                name, server = n, s
+            end
         end
+        if server == "" then
+            server = getNormalizedRealm()
+        end
+
         local fullname = name.."-"..server
-        local exist, i = isbanned(PBL.db.global.blackList, fullname)
+        local selfname, selfrealm = UnitName("player"), getNormalizedRealm()
+        if fullname == selfname.."-"..selfrealm then return end
+
+        local guid = contextData.unit and UnitGUID(contextData.unit) or ""
+        local exist, i = isBlacklisted(PBL.db.global.blackList, fullname, guid)
         local text = exist and "|cff008000Remove from PBL" or "|cffff0000Add to PBL"
         rootDescription:CreateButton(text, function()
-            local classFile = UnitClassBase(contextData.unit or fullname) or "UNSPECIFIED"
+            local classToken = (contextData.unit and UnitClassBase(contextData.unit)) or "UNSPECIFIED"
             local note = "Added from unitframe."
             if exist then
-                PBL:rmvfromlist(fullname, i)
+                PBL:removeBlacklistEntry(fullname, i)
             else
-                PBL:addtolist(name, server, L[classFile], 1, 1, guid..","..note)
+                PBL:addBlacklistEntry(name, server, classToken, 1, 1, note, guid)
             end
             PBL:refreshWidgetCore()
         end)
@@ -366,101 +403,52 @@ end
 -- end)
 
 -- --------------------------------------------------------------------------
--- Unit Tooltips
+-- Unit Tooltips (12.0.5 COMPATIBLE)
 -- --------------------------------------------------------------------------
 -- Insert blacklist information into unit tooltips.
--- TODO: Refactor significantly. This is a temporary implementation to match API changes from 10.0.2.
---       Will ned to use TooltipUtil.GetUnit and sub out titles and realm names from the unit name in the table.
+-- 12.0.5: Updated to use TooltipUtil.GetDisplayedUnit for better security and compatibility
 -- --------------------------------------------------------------------------
 local function OnTooltipSetUnit(tooltip, data)
 
-    -- Temporary bandaid fix pending rewrite to be fully compatible with 10.0.2 tooltip changes.
-    -- API changes mean that tooltip handlers now run on EVERY tooltip instead of native GameTooltips.
-    if tooltip ~= GameTooltip then return end
+    -- 12.0.5: Use TooltipUtil.GetDisplayedUnit for secure unit retrieval
+    local name, unit, guid = TooltipUtil.GetDisplayedUnit(tooltip)
 
-    local name, unit = tooltip:GetUnit()
-    if UnitIsPlayer(unit) and not UnitIsUnit(unit, "player") and not UnitIsUnit(unit, "party") then
+    -- 12.0.5: Enhanced security checks - prevent secret value errors
+    if not unit or issecretvalue(unit) then return end
+    if not UnitExists(unit) then return end
+
+    -- 12.1.7: Only process player units (exclude self and party/raid members)
+    if UnitIsPlayer(unit)
+       and not UnitIsUnit(unit, "player")
+       and not UnitInParty(unit)
+       and not UnitInRaid(unit) then
+        -- 12.0.5: Safe UnitName call with secret value protection
         local name, realm = UnitName(unit)
-        if realm == nil then
-            realm=GetRealmName()
-            realm=realm:gsub(" ","");
-        end
-        local fullname = name .. "-" .. realm;
+        if not name or issecretvalue(name) then return end
 
-        local banned, idx = isbanned(PBL.db.global.blackList,fullname)
-        local p = PBL.db.global.blackList[idx]
+        -- Handle realm name properly
+        if not realm or realm == "" then
+            realm = GetNormalizedRealmName() or GetRealmName():gsub(" ", "")
+        end
+
+        local fullname = name .. "-" .. realm
+
+        local banned, idx = isbanned(PBL.db.global.blackList, fullname, guid)
         if banned then
-            local banStr = PBL.db.profile.categories[tonumber(p.catIdx)] .. " (" .. PBL.db.profile.reasons[tonumber(p.reaIdx)] .. ")" .. " - " .. p.note
+            local p = PBL.db.global.blackList[idx]
+            local category = PBL.db.profile.categories[tonumber(p.catIdx)] or "Unknown"
+            local reason = PBL.db.profile.reasons[tonumber(p.reaIdx)] or "Unknown"
+            local banStr = category .. " (" .. reason .. ")" .. " - " .. (p.note or "")
+
+            -- 12.0.5: Safe tooltip modification
             tooltip:AddLine("Blacklisted (PBL): |cffFFFFFF" .. banStr .. "|r", 1, 0, 0, true)
             tooltip:AddLine(" ")
-            -- self:AddLine(PBL.db.global.blackList[idx].note, 1, 0, 0, true)
         end
     end
 end
 
 TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, OnTooltipSetUnit)
 
--- --------------------------------------------------------------------------
--- LFG Tooltips
--- --------------------------------------------------------------------------
--- Returns true if a value exists in a table.
--- TODO: Completely broken due to 10.0.0/2 changes.
---       Find another workaround or fall back to chat notifications instead.
--- --------------------------------------------------------------------------
-
--- local hooked = { }
-
--- local function OnLeaveHook(self)
--- 		GameTooltip:Hide();
--- end
-
--- -- ADD BAN TO LFG
--- hooksecurefunc("LFGListApplicationViewer_UpdateResults", function(self)
---     local buttons = self.ScrollFrame.buttons
---     local i, j
--- 	for i = 1, #buttons do
--- 		local button = buttons[i]
--- 		if not hooked[button] then
--- 			if button.applicantID and button.Members then
--- 				for j = 1, #button.Members do
--- 					local b = button.Members[j]
--- 					if not hooked[b] then
--- 						hooked[b] = 1
--- 						b:HookScript("OnEnter", function()
--- 							local appID = button.applicantID;
--- 							local name = C_LFGList.GetApplicantMemberInfo(appID, 1);
--- 							if not string.match(name, "-") then
--- 								local realm = GetRealmName();
--- 								realm=realm:gsub(" ","");
--- 								fullname = name.."-"..realm;
--- 							end
-
---                             local banned, idx = isbanned(PBL.db.global.blackList, fullname)
---                             local p = PBL.db.global.blackList[idx]
--- 							if banned then
---                                 local banStr = PBL.db.profile.categories[tonumber(p.catIdx)] .. " (" .. PBL.db.profile.reasons[tonumber(p.reaIdx)] .. ")" .. " - " .. p.note
---                                 GameTooltip:AddLine("\nBlacklisted (PBL): |cffFFFFFF" .. banStr .. "|r", 1, 0, 0, true)
---                                 GameTooltip:AddLine(" ")
--- 								GameTooltip:Show();
--- 							end
--- 						end)
--- 						b:HookScript("OnLeave", OnLeaveHook)
--- 					end
--- 				end
--- 			end
--- 		end
--- 	end
--- end)
-
--- Pseudocode for Temp. Fix:
--- Hook into LFG_LIST_APPLICANT_LIST_UPDATED
--- If LFG_LIST_APPLICANT_LIST_UPDATED == true, true:
---     LFG_LIST_APPLICANT_UPDATED returns new applicantID
---     C_LFGList.GetApplicantInfo(applicantID) returns table {applicantID, pendingApplicationStatus, numMembers, isNew, ...}
---        isNew returns true if applicant has not applied to the group before.
---     C_LFGList.GetApplicants() returns a table of applicantID. Can get memberIndex from this.
---        Grab table. Get index where table[applicantID] = applicantID (from LFG_LIST_APPLICANT_UPDATED or GetApplicantInfo())
---     C_LFGList.GetApplicantMemberInfo(applicantID, memberIndex) returns table {name, class, ...}
 
 -- --------------------------------------------------------------------------
 -- Event Handler - Group Join/Leave
@@ -471,79 +459,45 @@ TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, OnTooltipSetU
 -- --------------------------------------------------------------------------
 
 function PBL:gru_eventhandler()
-    local aux = false
     local latestGroupMembers = GetNumGroupMembers()
-    if self.db.profile.ShowAlert["count"] == latestGroupMembers then
-        return
-    elseif self.db.profile.ShowAlert["count"] > latestGroupMembers then
-        self.db.profile.ShowAlert["count"] = latestGroupMembers
-        local name, realm = "", "";
-        self.db.profile.ShowAlert["onparty"] = {}
-        for l=1, latestGroupMembers do
-            if latestGroupMembers < 6 then
-                name,realm = UnitName("party".. l)
-            else
-                name,realm = UnitName("raid".. l)
-            end
+
+    local previousOnParty = {}
+    for _, v in ipairs(self.db.profile.ShowAlert["onparty"]) do
+        previousOnParty[v] = true
+    end
+
+    local newOnParty = {}
+    local toAlert = {}
+
+    local prefix = IsInRaid() and "raid" or "party"
+    for i = 1, latestGroupMembers do
+        local unitToken = prefix..i
+        if UnitExists(unitToken) then
+            local name, realm = UnitName(unitToken)
             if name then
-                if (not realm) or (realm == " ") or (realm == "") then realm = GetRealmName(); realm=realm:gsub(" ",""); end
+                if not realm or realm == "" then
+                    realm = getNormalizedRealm()
+                end
                 local fullname = name.."-"..realm
-                if fullname ~= nil or fullname ~= "" then
-                    local exist, i = isbanned(PBL.db.global.blackList, fullname)
-                    if exist == true then
-                        table.insert(self.db.profile.ShowAlert["onparty"], fullname)
+                local unitGUID = UnitGUID(unitToken)
+                if isBlacklisted(PBL.db.global.blackList, fullname, unitGUID) then
+                    newOnParty[#newOnParty + 1] = fullname
+                    if not previousOnParty[fullname] then
+                        toAlert[#toAlert + 1] = fullname
+                        PBL:Print("|cffff0000"..L["Here is"], fullname, L["who is in your BlackList"])
                     end
-                end
-            end
-        end
-
-
-        return
-    elseif self.db.profile.ShowAlert["count"] == latestGroupMembers then
-        return
-    end
-
-    local pjs = {};
-    local name, realm= "", "";
-    local i
-    for i=1, latestGroupMembers do
-        if latestGroupMembers < 6 then
-            name,realm = UnitName("party".. i)
-        else
-            name,realm = UnitName("raid".. i)
-        end
-        if name then
-            if (not realm) or (realm == " ") or (realm == "") then realm = GetRealmName(); realm=realm:gsub(" ",""); end
-            local fullname = name.."-"..realm
-            if fullname ~= nil or fullname ~= "" then
-                local exist, i = isbanned(PBL.db.global.blackList, fullname)
-                local exist2, j = has_value(PBL.db.profile.ShowAlert["onparty"], fullname)
-                if exist == true then
-                    if exist2 == false then
-                        PBL:Print("|cffff0000"..L["Here is"],fullname,L["who is in your BlackList"])
-                        table.insert(self.db.profile.ShowAlert["onparty"], fullname)
-                        aux = true
-                    end
-                    pjs[#pjs + 1] = fullname
-                    self.db.profile.ShowAlert["count"] = latestGroupMembers
                 end
             end
         end
     end
 
-    if self.db.profile.ShowAlert["LeaveAlert"] == false and aux == true then
-        if #pjs ~= 0 then
-            local text = "";
-            for j=1, #pjs do
-                text = text..pjs[j].."\n"
-            end
-            if #pjs > 1 then
-                text = text..L["confirmMultipleTxt"]
-            else
-                text = text..L["confirmSingleTxt"]
-            end
-            StaticPopup_Show("CONFIRM_LEAVE_IGNORE", text);
-        end
+    self.db.profile.ShowAlert["onparty"] = newOnParty
+    self.db.profile.ShowAlert["count"] = latestGroupMembers
+
+    if self.db.profile.ShowAlert["LeaveAlert"] == false and #toAlert > 0 then
+        local text = table.concat(toAlert, "\n") .. "\n"
+        text = text .. (#toAlert > 1 and L["confirmMultipleTxt"] or L["confirmSingleTxt"])
+        StaticPopup_Show("CONFIRM_LEAVE_IGNORE", text)
     end
 end
 
@@ -561,28 +515,35 @@ local function myChatFilter(self, event, msg, author, ...)
     if PBL.db.profile.chatfilter.disabled then
         return false
     end
-    local category = ""
-    local exist, i = isbanned(PBL.db.global.blackList, author)
+
+    local authorName, authorRealm = author:match("^([^-]+)-(.+)$")
+    if not authorName then
+        authorName, authorRealm = author, getNormalizedRealm()
+    end
+
+    local exist, i = isBlacklisted(PBL.db.global.blackList, authorName.."-"..authorRealm)
     if exist then
         local banObj = PBL.db.global.blackList[i]
         local categorystr = PBL.db.profile.categories[tonumber(banObj.catIdx)]
         local reasonstr = PBL.db.profile.reasons[tonumber(banObj.reaIdx)]
-        if exist then
-            --DEFAULT_CHAT_FRAME:AddMessage(tostring(categorystr))
-            if banObj.catIdx ~= 1 then
-                category=" w "..tostring(categorystr)
-            end
-            return false, "|cffff3030[PBL:"..tostring(reasonstr)..category.."]|cffff7f7f "..msg, author, ...
+        local category = ""
+        if banObj.catIdx ~= 1 then
+            category = " w "..tostring(categorystr)
         end
+        return false, "|cffff3030[PBL:"..tostring(reasonstr)..category.."]|cffff7f7f "..msg, author, ...
     end
     return false
- end
+end
 
- ChatFrame_AddMessageEventFilter("CHAT_MSG_CHANNEL", myChatFilter)
- ChatFrame_AddMessageEventFilter("CHAT_MSG_SAY", myChatFilter)
- ChatFrame_AddMessageEventFilter("CHAT_MSG_YELL", myChatFilter)
- ChatFrame_AddMessageEventFilter("CHAT_MSG_WHISPER", myChatFilter)
- ChatFrame_AddMessageEventFilter("CHAT_MSG_RAID", myChatFilter)
- ChatFrame_AddMessageEventFilter("CHAT_MSG_PARTY", myChatFilter)
- ChatFrame_AddMessageEventFilter("CHAT_MSG_GUILD", myChatFilter)
- ChatFrame_AddMessageEventFilter("CHAT_MSG_INSTANCE", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_CHANNEL", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_SAY", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_YELL", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_WHISPER", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_RAID", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_PARTY", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_GUILD", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_INSTANCE_CHAT", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_INSTANCE_CHAT_LEADER", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_PARTY_LEADER", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_RAID_LEADER", myChatFilter)
+ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_RAID_WARNING", myChatFilter)
